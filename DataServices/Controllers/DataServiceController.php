@@ -72,6 +72,7 @@ class DataServiceController extends Controller
         $dataService = $this->dataServiceManager->readOne($id);
 
         $data = API::request()->getDecodedJsonBody();
+        $data["isAsynchronous"] ??= $dataService->isAsynchronous;
 
         $dataService->update($data);
 

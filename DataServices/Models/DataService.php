@@ -16,6 +16,7 @@ class DataService extends Model
     public ?string $name = null;
     public bool $isDemand;
     public bool $isOffer;
+    public bool $isAsynchronous = false;
     public string $hasEntityType;
     public string $hasWorkspace;
 
@@ -29,6 +30,7 @@ class DataService extends Model
         }
         $entity->setProperty("isDemand", $this->isDemand);
         $entity->setProperty("isOffer", $this->isOffer);
+        $entity->setProperty("isAsynchronous", $this->isAsynchronous);
         $entity->setRelationship("hasEntityType", $this->hasEntityType);
         $entity->setRelationship("hasWorkspace", $this->hasWorkspace);
         return $entity;
@@ -42,6 +44,7 @@ class DataService extends Model
         }
         $this->isDemand = $entity->getProperty("isDemand");
         $this->isOffer = $entity->getProperty("isOffer");
+        $this->isAsynchronous = $entity->getProperty("isAsynchronous") ?? false;
         $this->hasEntityType = $entity->getRelationship("hasEntityType");
         $this->hasWorkspace = $entity->getRelationship("hasWorkspace");
     }
