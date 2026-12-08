@@ -43,6 +43,12 @@ class DataServiceAccessManager
         return $dataServiceAccesses;
     }
 
+    public function belongsToWorkspace(string $id, string $workspaceId): bool
+    {
+        $entities = $this->entityManager->readMultiple($id, DataServiceAccess::TYPE, limit: 1, offset: 0);
+        return isset($entities[0]) && $entities[0]->getId() === $id && $entities[0]->getRelationship("hasWorkspace") === $workspaceId;
+    }
+
     public function update(DataServiceAccess $dataServiceAccess): void
     {
         $entity = $dataServiceAccess->toEntity();

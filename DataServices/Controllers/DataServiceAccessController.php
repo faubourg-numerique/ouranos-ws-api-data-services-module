@@ -2,51 +2,34 @@
 
 namespace API\Modules\DataServices\Controllers;
 
+use API\Controllers\EntityController;
 use API\Enums\MimeType;
-use API\Managers\PropertyManager;
-use API\Managers\TypeManager;
 use API\Managers\WorkspaceManager;
-use API\Modules\DSC\Managers\AuthorizationRegistryGrantManager;
-use API\Modules\DSC\Managers\AuthorizationRegistryManager;
-use API\Modules\DataServices\Managers\DataActionManager;
+use API\Models\ErrorInfo;
+use API\Modules\DataServices\Managers\DataServiceAccessCredentialManager;
 use API\Modules\DataServices\Managers\DataServiceAccessManager;
-use API\Modules\DataServices\Managers\DataServiceActionManager;
-use API\Modules\DataServices\Managers\DataServiceManager;
-use API\Modules\DataServices\Managers\DataServicePropertyManager;
+use API\Modules\DataServices\Managers\DataServiceAccessPolicyGenerator;
 use API\Modules\DataServices\Models\DataServiceAccess;
-use API\Modules\DSC\Models\DelegationEvidence;
-use API\Modules\DSC\Proxies\AuthorizationRegistryProxy;
 use API\StaticClasses\Utils;
 use Core\API;
 use Core\Controller;
 use Core\HttpResponseStatusCodes;
+use DomainException;
 
 class DataServiceAccessController extends Controller
 {
     private WorkspaceManager $workspaceManager;
-    private PropertyManager $propertyManager;
-    private TypeManager $typeManager;
-    private DataActionManager $dataActionManager;
-    private DataServiceManager $dataServiceManager;
-    private DataServiceActionManager $dataServiceActionManager;
-    private DataServicePropertyManager $dataServicePropertyManager;
     private DataServiceAccessManager $dataServiceAccessManager;
-    private AuthorizationRegistryManager $authorizationRegistryManager;
-    private AuthorizationRegistryGrantManager $authorizationRegistryGrantManager;
+    private DataServiceAccessCredentialManager $dataServiceAccessCredentialManager;
+    private DataServiceAccessPolicyGenerator $policyGenerator;
 
     public function __construct()
     {
         global $systemEntityManager;
         $this->workspaceManager = new WorkspaceManager($systemEntityManager);
-        $this->propertyManager = new PropertyManager($systemEntityManager);
-        $this->typeManager = new TypeManager($systemEntityManager);
-        $this->dataActionManager = new DataActionManager($systemEntityManager);
-        $this->dataServiceManager = new DataServiceManager($systemEntityManager);
-        $this->dataServiceActionManager = new DataServiceActionManager($systemEntityManager);
-        $this->dataServicePropertyManager = new DataServicePropertyManager($systemEntityManager);
         $this->dataServiceAccessManager = new DataServiceAccessManager($systemEntityManager);
-        $this->authorizationRegistryManager = new AuthorizationRegistryManager($systemEntityManager);
-        $this->authorizationRegistryGrantManager = new AuthorizationRegistryGrantManager($systemEntityManager);
+        $this->dataServiceAccessCredentialManager = new DataServiceAccessCredentialManager($systemEntityManager);
+        $this->policyGenerator = new DataServiceAccessPolicyGenerator($systemEntityManager);
     }
 
     public function index(string $workspaceId): void
@@ -112,12 +95,68 @@ class DataServiceAccessController extends Controller
     public function destroy(string $workspaceId, string $id): void
     {
         $workspace = $this->workspaceManager->readOne($workspaceId);
+        if (!$this->dataServiceAccessManager->belongsToWorkspace($id, $workspace->id)) {
+            $this->policyError(HttpResponseStatusCodes::HTTP_NOT_FOUND, "Data service access not found in this workspace");
+        }
 
         $dataServiceAccess = $this->dataServiceAccessManager->readOne($id);
+        if ($this->dataServiceAccessCredentialManager->hasForDataServiceAccess($dataServiceAccess->id)) {
+            $this->policyError(HttpResponseStatusCodes::HTTP_BAD_REQUEST, "At least one credential depends on this data service access");
+        }
 
         $this->dataServiceAccessManager->delete($dataServiceAccess);
 
         API::response()->setStatusCode(HttpResponseStatusCodes::HTTP_NO_CONTENT);
+        API::response()->send();
+    }
+
+    public function synchronize(string $workspaceId, string $id): void
+    {
+        $data = API::request()->getDecodedJsonBody();
+        $credentialType = $data["credentialType"] ?? null;
+        $serviceType = $data["serviceType"] ?? null;
+        if (!in_array($credentialType, ["Rego", "ODRL"], true) || !in_array($serviceType, ["WoT", "NGSI-LD"], true)) {
+            $this->policyError(HttpResponseStatusCodes::HTTP_BAD_REQUEST, "Choose Rego or ODRL and WoT or NGSI-LD");
+        }
+        if ($credentialType === "Rego" && $serviceType !== "WoT") {
+            $this->policyError(HttpResponseStatusCodes::HTTP_BAD_REQUEST, "Rego policy generation is available for WoT only");
+        }
+        if ($credentialType === "ODRL" && $serviceType !== "NGSI-LD") {
+            $this->policyError(HttpResponseStatusCodes::HTTP_BAD_REQUEST, "ODRL policy generation is available for NGSI-LD only");
+        }
+
+        $workspace = $this->workspaceManager->readOne($workspaceId);
+        if (!$this->dataServiceAccessManager->belongsToWorkspace($id, $workspace->id)) {
+            $this->policyError(HttpResponseStatusCodes::HTTP_NOT_FOUND, "Data service access not found in this workspace");
+        }
+        $dataServiceAccess = $this->dataServiceAccessManager->readOne($id);
+
+        try {
+            if ($credentialType === "Rego") {
+                $entityManager = (new EntityController())->buildEntityManager($workspace);
+                $policy = $this->policyGenerator->generateRego($dataServiceAccess, $entityManager);
+            } else {
+                $policy = $this->policyGenerator->generateOdrl($dataServiceAccess);
+            }
+            $credential = $this->dataServiceAccessCredentialManager->storePolicy($dataServiceAccess->id, $credentialType, $serviceType, $policy);
+        } catch (DomainException $exception) {
+            $this->policyError(HttpResponseStatusCodes::HTTP_BAD_REQUEST, $exception->getMessage());
+        }
+
+        API::response()->setStatusCode(HttpResponseStatusCodes::HTTP_OK);
+        API::response()->setHeader("Content-Type", MimeType::Json->value);
+        API::response()->setJsonBody($credential, JSON_UNESCAPED_SLASHES);
+        API::response()->send();
+    }
+
+    private function policyError(int $statusCode, string $title): never
+    {
+        $errorInfo = new ErrorInfo();
+        $errorInfo->title = $title;
+
+        API::response()->setStatusCode($statusCode);
+        API::response()->setHeader("Content-Type", MimeType::Json->value);
+        API::response()->setJsonBody($errorInfo, JSON_UNESCAPED_SLASHES);
         API::response()->send();
     }
 }
