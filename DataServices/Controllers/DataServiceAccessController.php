@@ -110,7 +110,7 @@ class DataServiceAccessController extends Controller
         API::response()->send();
     }
 
-    public function synchronize(string $workspaceId, string $id): void
+    public function publish(string $workspaceId, string $id): void
     {
         $data = API::request()->getDecodedJsonBody();
         $credentialType = $data["credentialType"] ?? null;
