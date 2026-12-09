@@ -8,6 +8,7 @@ use API\Managers\WorkspaceManager;
 use API\Models\ErrorInfo;
 use API\Modules\DataServices\Managers\DataServiceAccessCredentialManager;
 use API\Modules\DataServices\Managers\DataServiceAccessManager;
+use API\Modules\DataServices\Managers\DataServiceAccessPolicyDeployer;
 use API\Modules\DataServices\Managers\DataServiceAccessPolicyGenerator;
 use API\Modules\DataServices\Models\DataServiceAccess;
 use API\StaticClasses\Utils;
@@ -15,6 +16,7 @@ use Core\API;
 use Core\Controller;
 use Core\HttpResponseStatusCodes;
 use DomainException;
+use RuntimeException;
 
 class DataServiceAccessController extends Controller
 {
@@ -146,6 +148,29 @@ class DataServiceAccessController extends Controller
         API::response()->setStatusCode(HttpResponseStatusCodes::HTTP_OK);
         API::response()->setHeader("Content-Type", MimeType::Json->value);
         API::response()->setJsonBody($credential, JSON_UNESCAPED_SLASHES);
+        API::response()->send();
+    }
+
+    public function deploy(string $workspaceId, string $id): void
+    {
+        $workspace = $this->workspaceManager->readOne($workspaceId);
+        if (!$this->dataServiceAccessManager->belongsToWorkspace($id, $workspace->id)) {
+            $this->policyError(HttpResponseStatusCodes::HTTP_NOT_FOUND, "Data service access not found in this workspace");
+        }
+
+        $credentials = $this->dataServiceAccessCredentialManager->readForDataServiceAccess($id);
+        try {
+            (new DataServiceAccessPolicyDeployer())->deploy($credentials);
+        } catch (DomainException $exception) {
+            $status = $exception->getCode() === HttpResponseStatusCodes::HTTP_CONFLICT
+                ? HttpResponseStatusCodes::HTTP_CONFLICT
+                : HttpResponseStatusCodes::HTTP_BAD_REQUEST;
+            $this->policyError($status, $exception->getMessage());
+        } catch (RuntimeException $exception) {
+            $this->policyError(HttpResponseStatusCodes::HTTP_BAD_GATEWAY, $exception->getMessage());
+        }
+
+        API::response()->setStatusCode(HttpResponseStatusCodes::HTTP_NO_CONTENT);
         API::response()->send();
     }
 

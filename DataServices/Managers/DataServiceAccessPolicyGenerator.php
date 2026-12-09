@@ -15,6 +15,8 @@ use DomainException;
 
 class DataServiceAccessPolicyGenerator
 {
+    const WOT_ROUTES_COMMENT = "# ouranos-ws-wot-routes: ";
+
     private RoleManager $roleManager;
     private ContractDetailManager $contractDetailManager;
     private ContractManager $contractManager;
@@ -50,6 +52,7 @@ class DataServiceAccessPolicyGenerator
         $entities = null;
         $objectsByScope = [];
         $permissions = [];
+        $routes = [];
         foreach ($this->readContracts($dataServiceAccess) as [$contract, $detail]) {
             if (!$detail->scopeEntity) {
                 throw new DomainException("Set a scope entity on contract detail {$detail->id} to generate a WoT policy");
@@ -60,11 +63,19 @@ class DataServiceAccessPolicyGenerator
 
             $entities ??= $woTEntityManager->readMultiple(type: $type->name);
             $objects = $objectsByScope[$detail->scopeEntity] ??= $this->readScopedWoTObjects($entities, $detail->scopeEntity);
+            foreach ($objects as [$objectPath, $scheme, $port]) {
+                $uri = $objectPath . "/*";
+                $routes[$uri . "|" . $scheme . "|" . $port] = [
+                    "uri" => $uri,
+                    "port" => $port,
+                    "scheme" => $scheme,
+                ];
+            }
             foreach ($resources as [$name, $resource, $methods]) {
                 $paths = [];
-                foreach ($objects as [$objectId, $entity]) {
+                foreach ($objects as [$objectPath, , , $entity]) {
                     if ($entity->propertyExists($name)) {
-                        $path = "/{$objectId}/{$resource}/{$name}";
+                        $path = "{$objectPath}/{$resource}/{$name}";
                         $paths[$path] = $path;
                     }
                 }
@@ -79,9 +90,11 @@ class DataServiceAccessPolicyGenerator
             }
         }
 
+        $routesComment = self::WOT_ROUTES_COMMENT . json_encode(array_values($routes), JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
         $regoPermissions = json_encode($permissions, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT);
         $roleName = json_encode($role->name, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
         return <<<REGO
+        {$routesComment}
         package system
 
         import rego.v1
@@ -119,13 +132,24 @@ class DataServiceAccessPolicyGenerator
 
             $wotUrl = $entity->getProperty("wotUrl");
             $url = is_string($wotUrl) ? parse_url($wotUrl) : false;
-            if (empty($url["host"]) || !in_array(strtolower($url["scheme"] ?? ""), ["http", "https"], true)) {
+            $scheme = strtolower($url["scheme"] ?? "");
+            if (empty($url["host"]) || !in_array($scheme, ["http", "https"], true)) {
                 continue;
             }
 
-            $objectId = rawurldecode(basename(rtrim($url["path"] ?? "", "/")));
-            if (!in_array($objectId, ["", ".", ".."], true) && !str_contains($objectId, "/")) {
-                $objects[] = [$objectId, $entity];
+            $path = rtrim($url["path"] ?? "", "/");
+            $segments = array_map("rawurldecode", explode("/", substr($path, 1)));
+            $objectPath = "/" . implode("/", $segments);
+            if (!str_starts_with($path, "/") ||
+                array_intersect($segments, ["", ".", ".."]) ||
+                array_filter($segments, fn (string $segment) => str_contains($segment, "/")) ||
+                strpbrk($objectPath, "*?#%\\") !== false || preg_match('/[[:cntrl:]]/u', $objectPath) !== 0) {
+                continue;
+            }
+
+            $port = $url["port"] ?? ($scheme === "https" ? 443 : 80);
+            if ($port >= 1 && $port <= 65535) {
+                $objects[] = [$objectPath, $scheme, $port, $entity];
             }
         }
         return $objects;
