@@ -106,7 +106,13 @@ class DataServiceAccessPolicyGenerator
 
         permissions := {$regoPermissions}
 
-        allow if {
+        allow if count(matching_permissions) > 0
+
+        contract_detail_ids := [matching_permission.contractDetailId |
+            some matching_permission in matching_permissions
+        ]
+
+        matching_permissions := [permission |
             access_token := input.request.headers["x-access-token"]
             [_, payload, _] := io.jwt.decode(access_token)
             roles := payload.resource_access["ouranos-ws-wot"].roles
@@ -118,7 +124,7 @@ class DataServiceAccessPolicyGenerator
             now < permission.validToTime
             input.request.method in permission.methods
             input.request.path in permission.paths
-        }
+        ]
 
         REGO;
     }
