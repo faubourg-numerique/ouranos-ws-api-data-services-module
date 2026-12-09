@@ -81,6 +81,7 @@ class DataServiceAccessPolicyGenerator
                 }
                 if ($paths) {
                     $permissions[] = [
+                        "contractDetailId" => $detail->id,
                         "paths" => array_values($paths),
                         "methods" => $methods,
                         "validFromTime" => $contract->validFromTime,
