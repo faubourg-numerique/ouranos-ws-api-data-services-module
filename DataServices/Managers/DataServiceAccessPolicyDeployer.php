@@ -73,15 +73,17 @@ class DataServiceAccessPolicyDeployer
         }
 
         // Keep one shell under the deployment lock until the last SSH command completes.
+        $readyMarker = "ouranos-wot-ready-" . bin2hex(random_bytes(16));
         $shell = <<<'SHELL'
 result=$(mktemp) || exit 1
 trap 'rm -f -- "$result"' EXIT
-printf '0 0\n'
+printf '\n%s\n' "$1"
 sh -s "$result"
 SHELL;
         $lockPath = $this->resolvePath($settings["authDirectory"], ".deploy-wot-policies.lock");
-        array_push($command, "--", $host, $this->shellCommand(["flock", "-n", "-E", "3", "--", $lockPath, "sh", "-c", $shell]));
-        $this->runDeployment($command, $settings, $policies);
+        $lockCommand = ["flock", "-n", "-E", "3", "--", $lockPath, "sh", "-c", $shell, "sh", $readyMarker];
+        array_push($command, "--", $host, $this->shellCommand($lockCommand));
+        $this->runDeployment($command, $settings, $policies, $readyMarker);
     }
 
     private function preparePolicy(DataServiceAccessCredential $credential): array
@@ -137,7 +139,7 @@ SHELL;
             strpbrk($path, "*?#%\\") === false && preg_match('/[[:cntrl:]]/u', $path) === 0;
     }
 
-    private function runDeployment(array $command, array $settings, array $policies): void
+    private function runDeployment(array $command, array $settings, array $policies, string $readyMarker): void
     {
         $errors = tmpfile();
         if ($errors === false) {
@@ -152,7 +154,7 @@ SHELL;
             if (!is_resource($process)) {
                 throw new RuntimeException("Unable to start the WoT policy deployment");
             }
-            if ($this->readRemoteResponse() !== [0, ""]) {
+            if (!$this->waitForRemoteReady($readyMarker)) {
                 if ($this->closeRemoteSession($process) === 3) {
                     throw new DomainException("Another WoT deployment is in progress", 409);
                 }
@@ -181,6 +183,16 @@ SHELL;
         }
         $this->sshPipes = [];
         return is_resource($process) ? proc_close($process) : 0;
+    }
+
+    private function waitForRemoteReady(string $readyMarker): bool
+    {
+        while (($line = fgets($this->sshPipes[1], 4096)) !== false) {
+            if (rtrim($line, "\r\n") === $readyMarker) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private function readRemoteResponse(): ?array
