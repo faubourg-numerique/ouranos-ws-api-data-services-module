@@ -111,7 +111,6 @@ class DataServiceAccessPolicyDeployer
 
         return [
             "uuid" => $uuid,
-            "package" => $packageName,
             "policy" => $comment . "\npackage " . $packageName . "\n" . $rules,
             "routes" => $routes,
         ];
