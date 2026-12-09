@@ -4,12 +4,9 @@ namespace API\Modules\DataServices\Managers;
 
 use API\Modules\DataServices\Models\DataServiceAccessCredential;
 use DomainException;
-use FilesystemIterator;
 use JsonException;
 use Phar;
 use PharData;
-use RecursiveDirectoryIterator;
-use RecursiveIteratorIterator;
 use RuntimeException;
 use stdClass;
 use Symfony\Component\Yaml\Yaml;
@@ -19,6 +16,8 @@ class DataServiceAccessPolicyDeployer
 {
     private const UUID_PATTERN = '/\A[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\z/';
     private const ROUTE_MEMBERS_COMMENT = "# ouranos-ws-wot-credentials: ";
+
+    private array $sshPipes = [];
 
     public function deploy(array $credentials): void
     {
@@ -73,42 +72,16 @@ class DataServiceAccessPolicyDeployer
             array_push($command, "-o", "UserKnownHostsFile=" . $_ENV["WOT_SERVER_KNOWN_HOSTS_PATH"]);
         }
 
-        $source = file_get_contents(__FILE__);
-        if ($source === false || !str_starts_with($source, "<?php")) {
-            throw new RuntimeException("Unable to read the WoT policy deployer");
-        }
-        $remoteCode = substr($source, strlen("<?php")) . "\n\\" . self::class . "::runRemoteDeployment();";
-        array_push($command, "--", $host, "php -r " . escapeshellarg($remoteCode));
-        $this->runDeployment($command, json_encode([
-            "settings" => $settings,
-            "policies" => $policies,
-        ], JSON_THROW_ON_ERROR));
-    }
-
-    public static function runRemoteDeployment(): never
-    {
-        try {
-            if (!function_exists("yaml_parse")) {
-                throw new RuntimeException("Install php-yaml on the WoT server");
-            }
-            ini_set("yaml.decode_php", "0");
-            if (!class_exists(Yaml::class) && ($autoload = stream_resolve_include_path("Symfony/Component/Yaml/autoload.php"))) {
-                require_once $autoload;
-            }
-            if (!class_exists(Yaml::class)) {
-                throw new RuntimeException("Install php-symfony-yaml on the WoT server");
-            }
-            $payload = json_decode(stream_get_contents(STDIN), true, 512, JSON_THROW_ON_ERROR);
-            (new self())->deployOnWoTServer($payload["settings"], $payload["policies"]);
-        } catch (Throwable $exception) {
-            if ($exception instanceof DomainException && $exception->getCode() === 409) {
-                fwrite(STDOUT, $exception->getMessage() . "\n");
-                exit(3);
-            }
-            fwrite(STDERR, $exception . "\n");
-            exit(1);
-        }
-        exit(0);
+        // Keep one shell under the deployment lock until the last SSH command completes.
+        $shell = <<<'SHELL'
+result=$(mktemp) || exit 1
+trap 'rm -f -- "$result"' EXIT
+printf '0 0\n'
+sh -s "$result"
+SHELL;
+        $lockPath = $this->resolvePath($settings["authDirectory"], ".deploy-wot-policies.lock");
+        array_push($command, "--", $host, $this->shellCommand(["flock", "-n", "-E", "3", "--", $lockPath, "sh", "-c", $shell]));
+        $this->runDeployment($command, $settings, $policies);
     }
 
     private function preparePolicy(DataServiceAccessCredential $credential): array
@@ -164,38 +137,97 @@ class DataServiceAccessPolicyDeployer
             strpbrk($path, "*?#%\\") === false && preg_match('/[[:cntrl:]]/u', $path) === 0;
     }
 
-    private function runDeployment(array $command, string $payload): void
+    private function runDeployment(array $command, array $settings, array $policies): void
     {
-        $input = tmpfile();
-        $output = tmpfile();
         $errors = tmpfile();
-
+        if ($errors === false) {
+            throw new RuntimeException("Unable to prepare the WoT policy deployment");
+        }
+        $process = null;
         try {
-            if (!$input || !$output || !$errors || fwrite($input, $payload) !== strlen($payload)) {
-                throw new RuntimeException("Unable to prepare the WoT policy deployment");
+            if (!function_exists("yaml_parse") || !class_exists(Yaml::class)) {
+                throw new RuntimeException("Enable the YAML extension and install Symfony YAML in the Ouranos WS API runtime");
             }
-            rewind($input);
-            $process = proc_open($command, [$input, $output, $errors], $pipes);
+            $process = proc_open($command, [["pipe", "r"], ["pipe", "w"], $errors], $this->sshPipes);
             if (!is_resource($process)) {
                 throw new RuntimeException("Unable to start the WoT policy deployment");
             }
-            $status = proc_close($process);
-            if ($status === 3) {
-                rewind($output);
-                throw new DomainException(trim(stream_get_contents($output)), 409);
-            }
-            if ($status !== 0) {
-                rewind($errors);
-                error_log(trim(stream_get_contents($errors)));
-                throw new RuntimeException("The WoT policy deployment failed");
-            }
-        } finally {
-            foreach ([$input, $output, $errors] as $stream) {
-                if (is_resource($stream)) {
-                    fclose($stream);
+            if ($this->readRemoteResponse() !== [0, ""]) {
+                if ($this->closeRemoteSession($process) === 3) {
+                    throw new DomainException("Another WoT deployment is in progress", 409);
                 }
+                throw new RuntimeException("Unable to open the WoT deployment session");
+            }
+            $this->deployOnWoTServer($settings, $policies);
+            if ($this->closeRemoteSession($process) !== 0) {
+                throw new RuntimeException("The WoT deployment session ended unsuccessfully");
+            }
+        } catch (DomainException $exception) {
+            throw $exception;
+        } catch (Throwable $exception) {
+            rewind($errors);
+            error_log(trim($exception->getMessage() . "\n" . stream_get_contents($errors)));
+            throw new RuntimeException("The WoT policy deployment failed", 0, $exception);
+        } finally {
+            $this->closeRemoteSession($process);
+            fclose($errors);
+        }
+    }
+
+    private function closeRemoteSession($process): int
+    {
+        foreach ($this->sshPipes as $pipe) {
+            fclose($pipe);
+        }
+        $this->sshPipes = [];
+        return is_resource($process) ? proc_close($process) : 0;
+    }
+
+    private function readRemoteResponse(): ?array
+    {
+        $stream = $this->sshPipes[1];
+        $header = fgets($stream);
+        if ($header === false) {
+            return null;
+        }
+        if (!preg_match('/\A([0-9]+) +([0-9]+)\n\z/', $header, $match)) {
+            throw new RuntimeException("Invalid response from the WoT deployment session");
+        }
+        $output = "";
+        $length = (int) $match[2];
+        while (strlen($output) < $length) {
+            $chunk = fread($stream, min(65536, $length - strlen($output)));
+            if ($chunk === false || $chunk === "") {
+                throw new RuntimeException("Incomplete response from the WoT deployment session");
+            }
+            $output .= $chunk;
+        }
+        return [(int) $match[1], $output];
+    }
+
+    private function shellCommand(array $arguments): string
+    {
+        return implode(" ", array_map(static fn(string $argument): string => "'" . str_replace("'", "'\\''", $argument) . "'", $arguments));
+    }
+
+    private function executeRemote(array|string $command, ?string $input = null): array
+    {
+        $command = is_array($command) ? $this->shellCommand($command) : $command;
+        if ($input !== null) {
+            $command = "printf '%s' '" . base64_encode($input) . "' | base64 -d | " . $command;
+        }
+        // Frame the exit status and byte count separately from stdout, including binary data.
+        $request = "{\n{$command}\n} </dev/null >\"\$1\"\n" .
+            'printf \'%s %s\n\' "$?" "$(wc -c < "$1")"' . "\n" .
+            'cat -- "$1"' . "\n";
+
+        for ($offset = 0, $length = strlen($request); $offset < $length; $offset += $written) {
+            $written = @fwrite($this->sshPipes[0], substr($request, $offset, 65536));
+            if ($written === false || $written === 0) {
+                throw new RuntimeException("Unable to send a command to the WoT server");
             }
         }
+        return $this->readRemoteResponse() ?? throw new RuntimeException("The WoT deployment session was disconnected");
     }
 
     private function deployOnWoTServer(array $settings, array $credentials): void
@@ -205,67 +237,48 @@ class DataServiceAccessPolicyDeployer
         $policiesDirectory = $this->resolvePath($authDirectory, $settings["policiesDirectory"]);
         $composePath = $this->resolvePath($authDirectory, $settings["composePath"]);
         $compose = ["docker", "compose", "-f", $composePath];
-        $restart = [...$compose, "restart", "apisix"];
+        $restart = ["timeout", "--signal=KILL", "30s", ...$compose, "restart", "apisix"];
 
-        $lock = @fopen($this->resolvePath($authDirectory, ".deploy-wot-policies.lock"), "a");
-        if ($lock === false) {
-            throw new RuntimeException("Unable to open the WoT deployment lock");
+        $configuration = $this->parseConfiguration($this->readFile($configPath));
+        $policies = [];
+        foreach ($credentials as $credential) {
+            $policies[$this->policyPath($policiesDirectory, $credential["uuid"])] = $credential["policy"];
+        }
+        $this->updateRoutes($configuration, $settings, $credentials, $policiesDirectory, $policies);
+        $newConfig = Yaml::dump($configuration, 12, 2,
+            Yaml::DUMP_OBJECT_AS_MAP | Yaml::DUMP_EMPTY_ARRAY_AS_SEQUENCE | Yaml::DUMP_MULTI_LINE_LITERAL_BLOCK
+        ) . "#END\n";
+
+        $this->checkPolicies($compose, $settings["opaBinaryPath"], $policiesDirectory, $policies);
+        $changes = [...$policies, $configPath => $newConfig];
+        $originals = [];
+        foreach (array_keys($changes) as $path) {
+            $originals[$path] = $this->pathExists($path) ? $this->readFile($path) : null;
         }
 
+        $written = [];
+        $restartAttempted = false;
         try {
-            if (!flock($lock, LOCK_EX | LOCK_NB, $wouldBlock)) {
-                if ($wouldBlock) {
-                    throw new DomainException("Another WoT deployment is in progress", 409);
-                }
-                throw new RuntimeException("Unable to acquire the WoT deployment lock");
-            }
-
-            $oldConfig = $this->readFile($configPath);
-            $configuration = $this->parseConfiguration($oldConfig);
-            $policies = [];
-            foreach ($credentials as $credential) {
-                $policies[$this->policyPath($policiesDirectory, $credential["uuid"])] = $credential["policy"];
-            }
-            $this->updateRoutes($configuration, $settings, $credentials, $policiesDirectory, $policies);
-            $newConfig = Yaml::dump($configuration, 12, 2,
-                Yaml::DUMP_OBJECT_AS_MAP | Yaml::DUMP_EMPTY_ARRAY_AS_SEQUENCE | Yaml::DUMP_MULTI_LINE_LITERAL_BLOCK
-            ) . "#END\n";
-
-            $this->checkPolicies($compose, $settings["opaBinaryPath"], $policiesDirectory, $policies);
-            $changes = [...$policies, $configPath => $newConfig];
-            $originals = [];
             foreach ($changes as $path => $content) {
-                $originals[$path] = file_exists($path) ? $this->readFile($path) : null;
-            }
-
-            $written = [];
-            $restartAttempted = false;
-            try {
-                foreach ($changes as $path => $content) {
-                    if ($originals[$path] !== $content) {
-                        $this->writeFile($path, $content);
-                        $written[] = $path;
-                    }
+                if ($originals[$path] !== $content) {
+                    $this->writeFile($path, $content);
+                    $written[] = $path;
                 }
-                $restartAttempted = true;
+            }
+            $restartAttempted = true;
+            $this->runCommand($restart);
+        } catch (Throwable $exception) {
+            foreach (array_reverse($written) as $path) {
+                if ($originals[$path] === null) {
+                    $this->runCommand(["rm", "--", $path]);
+                } else {
+                    $this->writeFile($path, $originals[$path]);
+                }
+            }
+            if ($restartAttempted) {
                 $this->runCommand($restart);
-            } catch (Throwable $exception) {
-                foreach (array_reverse($written) as $path) {
-                    if ($originals[$path] === null) {
-                        if (!unlink($path)) {
-                            throw new RuntimeException("Unable to remove {$path} during rollback", 0, $exception);
-                        }
-                    } else {
-                        $this->writeFile($path, $originals[$path]);
-                    }
-                }
-                if ($restartAttempted) {
-                    $this->runCommand($restart);
-                }
-                throw $exception;
             }
-        } finally {
-            fclose($lock);
+            throw $exception;
         }
     }
 
@@ -274,15 +287,23 @@ class DataServiceAccessPolicyDeployer
         // LibYAML represents maps and sequences as arrays. Mark maps while keeping
         // them as arrays so that LibYAML can still resolve YAML merge keys.
         $mapMarker = "\0wot-map-" . bin2hex(random_bytes(8));
-        $configuration = yaml_parse($content, 0, $documents, [
-            YAML_MAP_TAG => static fn(array $map): array => [$mapMarker => true] + $map,
-            // Match the previous loader's boolean tokens. Single-letter values are strings.
-            YAML_BOOL_TAG => static fn(string $value): bool|string => match (strtolower($value)) {
-                "y", "n" => $value,
-                "false", "no", "off", "", "0" => false,
-                default => true,
-            },
-        ]);
+        $decodePhp = ini_set("yaml.decode_php", "0");
+        if ($decodePhp === false) {
+            throw new RuntimeException("Unable to disable PHP object decoding for apisix.yaml");
+        }
+        try {
+            $configuration = yaml_parse($content, 0, $documents, [
+                YAML_MAP_TAG => static fn(array $map): array => [$mapMarker => true] + $map,
+                // Match the previous loader's boolean tokens. Single-letter values are strings.
+                YAML_BOOL_TAG => static fn(string $value): bool|string => match (strtolower($value)) {
+                    "y", "n" => $value,
+                    "false", "no", "off", "", "0" => false,
+                    default => true,
+                },
+            ]);
+        } finally {
+            ini_set("yaml.decode_php", $decodePhp);
+        }
         if ($documents !== 1 || !is_array($configuration) || !isset($configuration[$mapMarker])) {
             throw new RuntimeException("Invalid apisix.yaml");
         }
@@ -427,8 +448,8 @@ class DataServiceAccessPolicyDeployer
         $targets = [];
         foreach ($credentials as $credential) {
             foreach ($credential["routes"] as $target) {
-                $uri = $target["uri"];
-                $destination = [$target["scheme"], $target["port"]];
+                $uri = $target->uri;
+                $destination = [$target->scheme, $target->port];
                 $targets[$uri] ??= ["destination" => $destination, "members" => []];
                 if ($targets[$uri]["destination"] !== $destination) {
                     throw new DomainException("WoT route {$uri} points to more than one upstream", 409);
@@ -467,7 +488,7 @@ class DataServiceAccessPolicyDeployer
                 $members += $previousMembers;
                 $routes[$index] = $newRoute;
             } else {
-                if (file_exists($policyPath)) {
+                if ($this->pathExists($policyPath)) {
                     $this->readSharedMembers($policyPath, $policies);
                 }
                 $routes[] = $newRoute;
@@ -475,7 +496,7 @@ class DataServiceAccessPolicyDeployer
 
             foreach (array_keys($members) as $uuid) {
                 $credentialPath = $this->policyPath($policiesDirectory, $uuid);
-                if (!isset($policies[$credentialPath]) && !is_file($credentialPath)) {
+                if (!isset($policies[$credentialPath]) && !$this->pathExists($credentialPath, "-f")) {
                     throw new DomainException("Missing Rego policy for credential {$uuid} on route {$uri}", 409);
                 }
             }
@@ -502,31 +523,29 @@ class DataServiceAccessPolicyDeployer
 
     private function readFile(string $path): string
     {
-        $content = @file_get_contents($path);
-        if ($content === false) {
-            throw new RuntimeException("Unable to read {$path}");
+        return $this->runCommand(["cat", "--", $path]);
+    }
+
+    private function pathExists(string $path, string $test = "-e"): bool
+    {
+        [$status] = $this->executeRemote(["test", $test, $path]);
+        if ($status > 1) {
+            throw new RuntimeException("Unable to check {$path} on the WoT server");
         }
-        return $content;
+        return $status === 0;
     }
 
     private function writeFile(string $path, string $content): void
     {
         $directory = dirname($path);
-        $permissions = file_exists($path) ? fileperms($path) : 0644;
-        $temporaryPath = tempnam($directory, ".wot-policy-");
-        if ($temporaryPath === false) {
-            throw new RuntimeException("Unable to prepare {$path}");
-        }
+        $permissions = $this->pathExists($path) ? rtrim($this->runCommand(["stat", "-Lc", "%a", "--", $path]), "\n") : "0644";
+        $temporaryPath = rtrim($this->runCommand(["mktemp", "--", $directory . "/.wot-policy-XXXXXX"]), "\n");
         try {
-            if (realpath(dirname($temporaryPath)) !== realpath($directory) || $permissions === false ||
-                file_put_contents($temporaryPath, $content) !== strlen($content) ||
-                !chmod($temporaryPath, $permissions & 07777) || !rename($temporaryPath, $path)) {
-                throw new RuntimeException("Unable to replace {$path}");
-            }
+            $this->runCommand("cat > " . $this->shellCommand([$temporaryPath]) . " && " .
+                $this->shellCommand(["chmod", "--", $permissions, $temporaryPath]) . " && " .
+                $this->shellCommand(["mv", "-fT", "--", $temporaryPath, $path]), $content);
         } finally {
-            if (file_exists($temporaryPath)) {
-                unlink($temporaryPath);
-            }
+            $this->runCommand(["rm", "-f", "--", $temporaryPath]);
         }
     }
 
@@ -542,12 +561,12 @@ class DataServiceAccessPolicyDeployer
             $archive = new PharData($archivePath);
             $archive->startBuffering();
             $prefix = rtrim($policiesDirectory, "/") . "/";
-            if (is_dir($policiesDirectory)) {
-                $files = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($prefix, FilesystemIterator::SKIP_DOTS));
-                foreach ($files as $file) {
-                    $path = $file->getPathname();
-                    if ($file->isFile() && str_ends_with($path, ".rego") && !isset($changes[$path])) {
-                        $archive->addFile($path, substr($path, strlen($prefix)));
+            if ($this->pathExists($policiesDirectory, "-d")) {
+                $paths = explode("\0", $this->runCommand(["find", $prefix, "-name", "*.rego", "-xtype", "f", "-print0"]));
+                sort($paths, SORT_STRING);
+                foreach ($paths as $path) {
+                    if ($path !== "" && !isset($changes[$path])) {
+                        $archive->addFromString(substr($path, strlen($prefix)), $this->readFile($path));
                     }
                 }
             }
@@ -556,7 +575,11 @@ class DataServiceAccessPolicyDeployer
             }
             $archive->stopBuffering();
             $archive->compress(Phar::GZ);
-            $this->runCommand([...$compose, "exec", "-T", "opa", $opaBinary, "check", "--bundle", "/dev/stdin"], $bundlePath);
+            $bundle = file_get_contents($bundlePath);
+            if ($bundle === false) {
+                throw new RuntimeException("Unable to read the WoT policy bundle");
+            }
+            $this->runCommand(["timeout", "--signal=KILL", "30s", ...$compose, "exec", "-T", "opa", $opaBinary, "check", "--bundle", "/dev/stdin"], $bundle);
         } finally {
             unset($archive);
             foreach ([$bundlePath, $archivePath] as $path) {
@@ -568,15 +591,13 @@ class DataServiceAccessPolicyDeployer
         }
     }
 
-    private function runCommand(array $command, string $inputPath = "/dev/null"): void
+    private function runCommand(array|string $command, ?string $input = null): string
     {
-        $process = proc_open(["timeout", "--signal=KILL", "30s", ...$command], [
-            ["file", $inputPath, "r"],
-            ["file", "/dev/null", "w"],
-            STDERR,
-        ], $pipes);
-        if (!is_resource($process) || proc_close($process) !== 0) {
-            throw new RuntimeException("WoT deployment command failed: " . implode(" ", $command));
+        [$status, $output] = $this->executeRemote($command, $input);
+        if ($status !== 0) {
+            $description = is_array($command) ? implode(" ", $command) : $command;
+            throw new RuntimeException("WoT deployment command failed ({$status}): {$description}");
         }
+        return $output;
     }
 }
