@@ -365,6 +365,7 @@ SHELL;
         return (object) [
             "id" => "wot-route-" . $this->routeDigest($uri),
             "uri" => $uri,
+            "plugin_config_id" => "wot-contract-detail-headers",
             "plugins" => (object) [
                 "openid-connect" => [
                     "client_id" => "ouranos-ws-wot",
@@ -374,7 +375,11 @@ SHELL;
                     "set_userinfo_header" => false,
                     "claim_validator" => ["audience" => ["match_with_client_id" => true]],
                 ],
-                "opa" => (object) ["host" => $settings["opaUrl"], "policy" => $this->routePackage($uri) . "/main"],
+                "opa" => (object) [
+                    "host" => $settings["opaUrl"],
+                    "policy" => $this->routePackage($uri) . "/main",
+                    "send_headers_upstream" => ["X-Contract-Detail-Ids"],
+                ],
             ],
             "upstream" => (object) [
                 "type" => "roundrobin",
