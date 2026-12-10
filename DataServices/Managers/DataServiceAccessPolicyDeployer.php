@@ -15,7 +15,6 @@ use Throwable;
 class DataServiceAccessPolicyDeployer
 {
     private const UUID_PATTERN = '/\A[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\z/';
-    private const ROUTE_MEMBERS_COMMENT = "# ouranos-ws-wot-credentials: ";
 
     private array $sshPipes = [];
 
@@ -124,7 +123,7 @@ SHELL;
 
         return [
             "uuid" => $uuid,
-            "policy" => $comment . "\npackage " . $packageName . "\n" . $rules,
+            "policy" => "package " . $packageName . "\n" . $rules,
             "routes" => $routes,
         ];
     }
@@ -390,23 +389,24 @@ SHELL;
         $message = "Invalid membership in " . basename($policyPath);
         try {
             $content = $policies[$policyPath] ?? $this->readFile($policyPath);
-            $firstLine = explode("\n", $content, 2)[0];
-            if (!str_starts_with($firstLine, self::ROUTE_MEMBERS_COMMENT)) {
-                throw new RuntimeException($message);
-            }
-            $members = json_decode(substr($firstLine, strlen(self::ROUTE_MEMBERS_COMMENT)), false, 512, JSON_THROW_ON_ERROR);
-        } catch (RuntimeException | JsonException $exception) {
+        } catch (RuntimeException $exception) {
             throw new DomainException($message, 409, $exception);
         }
-        if (!is_array($members) || !$members) {
-            throw new DomainException($message, 409);
-        }
-        foreach ($members as $uuid) {
-            if (!is_string($uuid) || preg_match(self::UUID_PATTERN, $uuid) !== 1) {
+
+        $members = [];
+        foreach (explode("\n", $content) as $line) {
+            if (!str_starts_with($line, "allow ")) {
+                continue;
+            }
+            if (preg_match('/\Aallow if data\.wot_([a-f0-9]{8}(?:_[a-f0-9]{4}){3}_[a-f0-9]{12})\.main\.allow == true\r?\z/', $line, $match) !== 1) {
                 throw new DomainException($message, 409);
             }
+            $members[str_replace("_", "-", $match[1])] = true;
         }
-        return array_fill_keys($members, true);
+        if (!$members) {
+            throw new DomainException($message, 409);
+        }
+        return $members;
     }
 
     private function routeMembers(stdClass $route, string $uri, string $policiesDirectory, array $policies): ?array
@@ -431,18 +431,44 @@ SHELL;
     {
         $members = array_keys($members);
         sort($members, SORT_STRING);
-        $metadata = json_encode($members, JSON_THROW_ON_ERROR);
-        $metadata = str_replace('","', '", "', $metadata);
+        $package = $this->routePackage($uri);
+        $references = [];
         $rules = [];
         foreach ($members as $uuid) {
-            $rules[] = "allow if data.{$this->credentialPackage($uuid)}.main.allow == true";
+            $reference = "data.{$this->credentialPackage($uuid)}";
+            $references[] = "        {$reference},";
+            $rules[] = "allow if {$reference}.main.allow == true";
         }
-        return self::ROUTE_MEMBERS_COMMENT . $metadata . "\n" .
-            "package {$this->routePackage($uri)}\n\n" .
-            "import rego.v1\n\n" .
-            "default allow := false\n\n" .
-            'main := {"allow": allow}' . "\n\n" .
-            implode("\n", $rules) . "\n";
+        $references = implode("\n", $references);
+        $rules = implode("\n", $rules);
+
+        return <<<REGO
+        package {$package}
+
+        import rego.v1
+
+        default allow := false
+
+        main := {
+            "allow": allow,
+            "contract_detail_ids": contract_detail_ids,
+            "headers": {"X-Contract-Detail-Ids": value |
+                count(contract_detail_ids) > 0
+                value := concat(",", contract_detail_ids)
+            },
+        }
+
+        contract_detail_ids := [id |
+            some policy in [
+        {$references}
+            ]
+            policy.main.allow == true
+            some id in policy.contract_detail_ids
+        ]
+
+        {$rules}
+
+        REGO;
     }
 
     private function updateRoutes(stdClass $configuration, array $settings, array $credentials, string $policiesDirectory, array &$policies): void
