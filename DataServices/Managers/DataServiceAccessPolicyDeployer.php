@@ -3,11 +3,10 @@
 namespace API\Modules\DataServices\Managers;
 
 use API\Modules\DataServices\Models\DataServiceAccessCredential;
-use DomainException;
+use API\Modules\DataServices\Exceptions\PolicyException;
 use JsonException;
 use Phar;
 use PharData;
-use RuntimeException;
 use stdClass;
 use Symfony\Component\Yaml\Yaml;
 use Throwable;
@@ -23,17 +22,22 @@ class DataServiceAccessPolicyDeployer
         $policies = [];
         foreach ($credentials as $credential) {
             if ($credential->credentialType === "Rego" && $credential->serviceType === "WoT") {
-                $policies[] = $this->preparePolicy($credential);
+                try {
+                    $policies[] = $this->preparePolicy($credential);
+                } catch (PolicyException $exception) {
+                    $exception->context["dataServiceAccessId"] = $credential->hasDataServiceAccess;
+                    throw $exception;
+                }
             }
         }
         if (!$policies) {
-            throw new DomainException("Publish a Rego WoT policy before deploying this data service access");
+            throw new PolicyException("MANUAL_REGO_POLICY_MISSING", ["dataServiceAccessId" => $credentials[0]->hasDataServiceAccess ?? null]);
         }
 
         $host = $_ENV["WOT_SERVER_HOST"] ?? "";
         $username = $_ENV["WOT_SERVER_USERNAME"] ?? "";
         if (!$host || !$username) {
-            throw new RuntimeException("Configure the WoT server SSH host and username");
+            throw new PolicyException("DEPLOYMENT_SETTING_MISSING", ["settingName" => !$host ? "WOT_SERVER_HOST" : "WOT_SERVER_USERNAME"]);
         }
 
         $settings = [];
@@ -49,7 +53,7 @@ class DataServiceAccessPolicyDeployer
         ] as $setting => $variable) {
             $value = $_ENV[$variable] ?? "";
             if ($value === "") {
-                throw new RuntimeException("Configure {$variable} for WoT policy deployment");
+                throw new PolicyException("DEPLOYMENT_SETTING_MISSING", ["settingName" => $variable]);
             }
             $settings[$setting] = $value;
         }
@@ -87,37 +91,45 @@ SHELL;
 
     private function preparePolicy(DataServiceAccessCredential $credential): array
     {
+        $context = ["dataServiceAccessCredentialId" => $credential->id];
         if (!preg_match('/\Aurn:ngsi-ld:DataServiceAccessCredential:([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\z/i', $credential->id, $matches)) {
-            throw new DomainException("The data service access credential must have a UUID");
+            throw new PolicyException("CREDENTIAL_ID_INVALID", $context);
         }
         $uuid = strtolower($matches[1]);
         $packageName = "wot_" . str_replace("-", "_", $uuid);
         $policy = $credential->serializedCredential;
         if (!is_string($policy)) {
-            throw new DomainException("The Rego policy must be a string");
+            throw new PolicyException("REGO_CONTENT_INVALID", $context);
         }
 
         $prefix = DataServiceAccessPolicyGenerator::WOT_ROUTES_COMMENT;
         [$comment, $package, $rules] = array_pad(explode("\n", $policy, 3), 3, "");
         if (!str_starts_with($comment, $prefix) || rtrim($package, "\r") !== "package system" || !$rules) {
-            throw new DomainException("Publish the Rego WoT policy again to add the deployment information");
+            throw new PolicyException("REGO_HEADER_MISSING", $context);
         }
 
         try {
             $routes = json_decode(substr($comment, strlen($prefix)), false, 512, JSON_THROW_ON_ERROR);
         } catch (JsonException $exception) {
-            throw new DomainException("Invalid route metadata in the Rego WoT policy", 0, $exception);
+            throw new PolicyException("ROUTE_METADATA_JSON_INVALID", $context, $exception);
         }
         if (!is_array($routes)) {
-            throw new DomainException("Invalid route metadata in the Rego WoT policy");
+            throw new PolicyException("ROUTE_METADATA_LIST_INVALID", $context);
         }
-        foreach ($routes as $route) {
+        foreach ($routes as $index => $route) {
             $uri = $route->uri ?? null;
             $port = $route->port ?? null;
-            if (!is_string($uri) || !$this->isObjectUri($uri) ||
-                !is_int($port) || $port < 1 || $port > 65535 ||
-                !in_array($route->scheme ?? null, ["http", "https"], true)) {
-                throw new DomainException("Invalid object URI, port or scheme in the Rego WoT policy");
+            unset($context["routeUri"]);
+            $context["routeIndex"] = $index;
+            if (!is_string($uri) || !$this->isObjectUri($uri)) {
+                throw new PolicyException("ROUTE_URI_INVALID", $context);
+            }
+            $context["routeUri"] = $uri;
+            if (!is_int($port) || $port < 1 || $port > 65535) {
+                throw new PolicyException("ROUTE_PORT_INVALID", $context);
+            }
+            if (!in_array($route->scheme ?? null, ["http", "https"], true)) {
+                throw new PolicyException("ROUTE_SCHEME_INVALID", $context);
             }
         }
 
@@ -142,33 +154,39 @@ SHELL;
     {
         $errors = tmpfile();
         if ($errors === false) {
-            throw new RuntimeException("Unable to prepare the WoT policy deployment");
+            throw new PolicyException("DEPLOYMENT_TEMP_FILE_FAILED");
         }
         $process = null;
         try {
             if (!function_exists("yaml_parse") || !class_exists(Yaml::class)) {
-                throw new RuntimeException("Enable the YAML extension and install Symfony YAML in the Ouranos WS API runtime");
+                throw new PolicyException("YAML_RUNTIME_MISSING");
             }
             $process = proc_open($command, [["pipe", "r"], ["pipe", "w"], $errors], $this->sshPipes);
             if (!is_resource($process)) {
-                throw new RuntimeException("Unable to start the WoT policy deployment");
+                throw new PolicyException("SSH_PROCESS_START_FAILED");
             }
             if (!$this->waitForRemoteReady($readyMarker)) {
                 if ($this->closeRemoteSession($process) === 3) {
-                    throw new DomainException("Another WoT deployment is in progress", 409);
+                    throw new PolicyException("WOT_DEPLOYMENT_BUSY");
                 }
-                throw new RuntimeException("Unable to open the WoT deployment session");
+                rewind($errors);
+                $diagnostics = stream_get_contents($errors);
+                $code = match (true) {
+                    str_contains($diagnostics, "Host key verification failed") => "SSH_HOST_KEY_FAILED",
+                    str_contains($diagnostics, "Permission denied (") => "SSH_AUTHENTICATION_FAILED",
+                    str_contains($diagnostics, "Connection timed out") => "SSH_CONNECTION_TIMEOUT",
+                    default => "SSH_SESSION_OPEN_FAILED"
+                };
+                throw new PolicyException($code);
             }
             $this->deployOnWoTServer($settings, $policies);
             if ($this->closeRemoteSession($process) !== 0) {
-                throw new RuntimeException("The WoT deployment session ended unsuccessfully");
+                throw new PolicyException("SSH_SESSION_END_FAILED");
             }
-        } catch (DomainException $exception) {
+        } catch (PolicyException $exception) {
             throw $exception;
         } catch (Throwable $exception) {
-            rewind($errors);
-            error_log(trim($exception->getMessage() . "\n" . stream_get_contents($errors)));
-            throw new RuntimeException("The WoT policy deployment failed", 0, $exception);
+            throw new PolicyException("WOT_DEPLOYMENT_FAILED", [], $exception);
         } finally {
             $this->closeRemoteSession($process);
             fclose($errors);
@@ -202,14 +220,14 @@ SHELL;
             return null;
         }
         if (!preg_match('/\A([0-9]+) +([0-9]+)\n\z/', $header, $match)) {
-            throw new RuntimeException("Invalid response from the WoT deployment session");
+            throw new PolicyException("SSH_RESPONSE_INVALID");
         }
         $output = "";
         $length = (int) $match[2];
         while (strlen($output) < $length) {
             $chunk = fread($stream, min(65536, $length - strlen($output)));
             if ($chunk === false || $chunk === "") {
-                throw new RuntimeException("Incomplete response from the WoT deployment session");
+                throw new PolicyException("SSH_RESPONSE_INCOMPLETE");
             }
             $output .= $chunk;
         }
@@ -235,10 +253,10 @@ SHELL;
         for ($offset = 0, $length = strlen($request); $offset < $length; $offset += $written) {
             $written = @fwrite($this->sshPipes[0], substr($request, $offset, 65536));
             if ($written === false || $written === 0) {
-                throw new RuntimeException("Unable to send a command to the WoT server");
+                throw new PolicyException("SSH_SEND_FAILED");
             }
         }
-        return $this->readRemoteResponse() ?? throw new RuntimeException("The WoT deployment session was disconnected");
+        return $this->readRemoteResponse() ?? throw new PolicyException("SSH_DISCONNECTED");
     }
 
     private function deployOnWoTServer(array $settings, array $credentials): void
@@ -250,17 +268,18 @@ SHELL;
         $compose = ["docker", "compose", "-f", $composePath];
         $restart = ["timeout", "--signal=KILL", "30s", ...$compose, "restart", "apisix"];
 
-        $configuration = $this->parseConfiguration($this->readFile($configPath));
+        $configuration = $this->parseConfiguration($this->runCommand(["cat", "--", $configPath], null, "APISIX_CONFIG_READ_FAILED"));
         $policies = [];
         foreach ($credentials as $credential) {
             $policies[$this->policyPath($policiesDirectory, $credential["uuid"])] = $credential["policy"];
         }
         $this->updateRoutes($configuration, $settings, $credentials, $policiesDirectory, $policies);
-        $newConfig = Yaml::dump($configuration, 12, 2,
+        $newConfig = PolicyException::attempt("APISIX_CONFIG_ENCODING_FAILED", [], fn () => Yaml::dump($configuration, 12, 2,
             Yaml::DUMP_OBJECT_AS_MAP | Yaml::DUMP_EMPTY_ARRAY_AS_SEQUENCE | Yaml::DUMP_MULTI_LINE_LITERAL_BLOCK
-        ) . "#END\n";
+        )) . "#END\n";
 
-        $this->checkPolicies($compose, $settings["opaBinaryPath"], $policiesDirectory, $policies);
+        PolicyException::attempt("OPA_BUNDLE_BUILD_FAILED", [], fn () =>
+            $this->checkPolicies($compose, $settings["opaBinaryPath"], $policiesDirectory, $policies));
         $changes = [...$policies, $configPath => $newConfig];
         $originals = [];
         foreach (array_keys($changes) as $path) {
@@ -277,19 +296,32 @@ SHELL;
                 }
             }
             $restartAttempted = true;
-            $this->runCommand($restart);
+            $this->runCommand($restart, null, "APISIX_RESTART_FAILED");
         } catch (Throwable $exception) {
+            $failure = $exception instanceof PolicyException ? $exception : new PolicyException("WOT_DEPLOYMENT_FAILED", [], $exception);
             foreach (array_reverse($written) as $path) {
-                if ($originals[$path] === null) {
-                    $this->runCommand(["rm", "--", $path]);
-                } else {
-                    $this->writeFile($path, $originals[$path]);
+                try {
+                    if ($originals[$path] === null) {
+                        $this->runCommand(["rm", "--", $path], null, "RESTORE_NEW_FILE_FAILED", $this->fileContext($path));
+                    } else {
+                        $this->writeFile($path, $originals[$path]);
+                    }
+                } catch (Throwable $restoreError) {
+                    $code = $originals[$path] === null ? "RESTORE_NEW_FILE_FAILED" : "RESTORE_FILE_FAILED";
+                    $failure->additionalErrors[] = new PolicyException($code, $this->fileContext($path), $restoreError);
                 }
             }
             if ($restartAttempted) {
-                $this->runCommand($restart);
+                try {
+                    $this->runCommand($restart, null, "RESTORE_APISIX_FAILED");
+                } catch (Throwable $restoreError) {
+                    $failure->additionalErrors[] = new PolicyException("RESTORE_APISIX_FAILED", [], $restoreError);
+                }
             }
-            throw $exception;
+            if (str_starts_with($failure->errorCode, "SSH_")) {
+                $failure->additionalErrors[] = new PolicyException("RESTORE_UNCONFIRMED");
+            }
+            throw $failure;
         }
     }
 
@@ -300,7 +332,7 @@ SHELL;
         $mapMarker = "\0wot-map-" . bin2hex(random_bytes(8));
         $decodePhp = ini_set("yaml.decode_php", "0");
         if ($decodePhp === false) {
-            throw new RuntimeException("Unable to disable PHP object decoding for apisix.yaml");
+            throw new PolicyException("YAML_DECODING_UNSAFE");
         }
         try {
             $configuration = yaml_parse($content, 0, $documents, [
@@ -316,7 +348,7 @@ SHELL;
             ini_set("yaml.decode_php", $decodePhp);
         }
         if ($documents !== 1 || !is_array($configuration) || !isset($configuration[$mapMarker])) {
-            throw new RuntimeException("Invalid apisix.yaml");
+            throw new PolicyException("APISIX_CONFIG_INVALID");
         }
         return $this->restoreYamlMaps($configuration, $mapMarker);
     }
@@ -327,7 +359,7 @@ SHELL;
             return $value;
         }
         if ($depth >= 512) {
-            throw new RuntimeException("Invalid nesting in apisix.yaml");
+            throw new PolicyException("APISIX_CONFIG_NESTING_INVALID");
         }
         $isMap = isset($value[$mapMarker]);
         unset($value[$mapMarker]);
@@ -389,27 +421,30 @@ SHELL;
         ];
     }
 
-    private function readSharedMembers(string $policyPath, array $policies): array
+    private function readSharedMembers(string $policyPath, array $policies, string $uri): array
     {
-        $message = "Invalid membership in " . basename($policyPath);
+        $context = ["sharedPolicyFile" => basename($policyPath), "routeUri" => $uri];
         try {
             $content = $policies[$policyPath] ?? $this->readFile($policyPath);
-        } catch (RuntimeException $exception) {
-            throw new DomainException($message, 409, $exception);
+        } catch (PolicyException $exception) {
+            if ($exception->errorCode !== "REMOTE_FILE_READ_FAILED") {
+                throw $exception;
+            }
+            throw new PolicyException("SHARED_POLICY_UNREADABLE", $context, $exception);
         }
 
         $members = [];
-        foreach (explode("\n", $content) as $line) {
+        foreach (explode("\n", $content) as $index => $line) {
             if (!str_starts_with($line, "allow ")) {
                 continue;
             }
             if (preg_match('/\Aallow if data\.wot_([a-f0-9]{8}(?:_[a-f0-9]{4}){3}_[a-f0-9]{12})\.main\.allow == true\r?\z/', $line, $match) !== 1) {
-                throw new DomainException($message, 409);
+                throw new PolicyException("SHARED_POLICY_RULE_INVALID", $context + ["lineNumber" => $index + 1]);
             }
             $members[str_replace("_", "-", $match[1])] = true;
         }
         if (!$members) {
-            throw new DomainException($message, 409);
+            throw new PolicyException("SHARED_POLICY_EMPTY", $context);
         }
         return $members;
     }
@@ -421,7 +456,7 @@ SHELL;
         $digest = $this->routeDigest($uri);
         $routePackage = $this->routePackage($uri);
         if ($routeId === "wot-route-{$digest}" && $opaPolicy === "{$routePackage}/main") {
-            return $this->readSharedMembers($this->policyPath($policiesDirectory, $routePackage), $policies);
+            return $this->readSharedMembers($this->policyPath($policiesDirectory, $routePackage), $policies, $uri);
         }
         if (is_string($routeId) && preg_match('/\Awot-(.+)-' . $digest . '\z/', $routeId, $legacy)) {
             $uuid = $legacy[1];
@@ -480,24 +515,30 @@ SHELL;
     {
         $routes = property_exists($configuration, "routes") ? $configuration->routes : [];
         if (!is_array($routes) || !array_is_list($routes)) {
-            throw new RuntimeException("Invalid routes in apisix.yaml");
+            throw new PolicyException("APISIX_ROUTES_INVALID");
         }
-        foreach ($routes as $route) {
-            if (!$route instanceof stdClass) {
-                throw new RuntimeException("Invalid routes in apisix.yaml");
+        foreach ($routes as $index => $route) {
+            if (!$route instanceof stdClass || !is_array($route->uris ?? []) || !is_string($route->uri ?? "")) {
+                throw new PolicyException("APISIX_ROUTE_INVALID", ["routeIndex" => $index]);
             }
         }
 
         $targets = [];
         foreach ($credentials as $credential) {
-            foreach ($credential["routes"] as $target) {
+            foreach ($credential["routes"] as $index => $target) {
                 $uri = $target->uri;
                 $destination = [$target->scheme, $target->port];
-                $targets[$uri] ??= ["destination" => $destination, "members" => []];
+                $targets[$uri] ??= ["destination" => $destination, "members" => [], "routeIndexes" => []];
                 if ($targets[$uri]["destination"] !== $destination) {
-                    throw new DomainException("WoT route {$uri} points to more than one upstream", 409);
+                    throw new PolicyException("ROUTE_MULTIPLE_UPSTREAMS", [
+                        "routeUri" => $uri,
+                        "destinations" => [implode(":", $targets[$uri]["destination"]), implode(":", $destination)],
+                        "conflictingDataServiceAccessCredentialIds" => $this->credentialIds($targets[$uri]["members"] + [$credential["uuid"] => true]),
+                        "routeIndexes" => [...$targets[$uri]["routeIndexes"], $index]
+                    ]);
                 }
                 $targets[$uri]["members"][$credential["uuid"]] = true;
+                $targets[$uri]["routeIndexes"][] = $index;
             }
         }
 
@@ -511,28 +552,34 @@ SHELL;
                     ($route->uri ?? null) === $uri || in_array($uri, $route->uris ?? [], true);
             });
 
+            $context = ["routeId" => $newRoute->id, "routeUri" => $uri, "conflictingDataServiceAccessCredentialIds" => $this->credentialIds($members)];
             if ($matches) {
+                $context["existingRouteIds"] = array_column($matches, "id");
                 $index = array_key_first($matches);
                 $route = $matches[$index];
                 if (count($matches) !== 1 || ($route->uri ?? null) !== $uri || !empty($route->uris)) {
-                    throw new DomainException("APISIX route {$uri} already exists", 409);
+                    throw new PolicyException(count($matches) !== 1 ? "ROUTE_MATCH_AMBIGUOUS" : "ROUTE_ID_OR_URI_CONFLICT", $context);
                 }
                 $previousMembers = $this->routeMembers($route, $uri, $policiesDirectory, $policies);
                 if ($previousMembers === null) {
-                    throw new DomainException("APISIX route {$uri} already exists", 409);
+                    throw new PolicyException("ROUTE_NOT_MANAGED", $context);
                 }
                 $oldNodes = $route->upstream->nodes ?? null;
                 $oldUpstream = (array) ($route->upstream ?? new stdClass());
                 $oldScheme = array_key_exists("scheme", $oldUpstream) ? $oldUpstream["scheme"] : "http";
                 if (array_diff_key($previousMembers, $members) &&
                     ((array) $oldNodes !== $newRoute->upstream->nodes || $oldScheme !== $newRoute->upstream->scheme)) {
-                    throw new DomainException("APISIX route {$uri} points to a different upstream", 409);
+                    throw new PolicyException("ROUTE_UPSTREAM_CONFLICT", [
+                        "existingDestination" => $oldScheme . "://" . implode(", ", array_keys((array) $oldNodes)),
+                        "requestedDestination" => $scheme . "://" . $settings["upstreamHost"] . ":" . $port,
+                        "conflictingDataServiceAccessCredentialIds" => $this->credentialIds($previousMembers + $members)
+                    ] + $context);
                 }
                 $members += $previousMembers;
                 $routes[$index] = $newRoute;
             } else {
                 if ($this->pathExists($policyPath)) {
-                    $this->readSharedMembers($policyPath, $policies);
+                    $this->readSharedMembers($policyPath, $policies, $uri);
                 }
                 $routes[] = $newRoute;
             }
@@ -540,7 +587,9 @@ SHELL;
             foreach (array_keys($members) as $uuid) {
                 $credentialPath = $this->policyPath($policiesDirectory, $uuid);
                 if (!isset($policies[$credentialPath]) && !$this->pathExists($credentialPath, "-f")) {
-                    throw new DomainException("Missing Rego policy for credential {$uuid} on route {$uri}", 409);
+                    throw new PolicyException("REFERENCED_POLICY_MISSING", $context + [
+                        "missingDataServiceAccessCredentialId" => "urn:ngsi-ld:DataServiceAccessCredential:{$uuid}"
+                    ]);
                 }
             }
             $policies[$policyPath] = $this->buildSharedPolicy($uri, $members);
@@ -556,7 +605,10 @@ SHELL;
                     $existingMembers = $this->routeMembers($route, $existingUri, $policiesDirectory, $policies);
                     $members = $target["members"];
                     if ($existingMembers !== null && (array_diff_key($existingMembers, $members) || array_diff_key($members, $existingMembers))) {
-                        throw new DomainException("APISIX route {$uri} overlaps {$existingUri}", 409);
+                        throw new PolicyException("ROUTE_OVERLAP", [
+                            "routeUri" => $uri, "conflictingRouteUri" => $existingUri,
+                            "conflictingDataServiceAccessCredentialIds" => $this->credentialIds($existingMembers + $members)
+                        ]);
                     }
                 }
             }
@@ -564,16 +616,31 @@ SHELL;
         $configuration->routes = $routes;
     }
 
+    private function credentialIds(array $members): array
+    {
+        return array_map(fn ($uuid) => "urn:ngsi-ld:DataServiceAccessCredential:{$uuid}", array_keys($members));
+    }
+
+    private function fileContext(string $path): array
+    {
+        $context = ["fileName" => basename($path)];
+        $uuid = pathinfo($path, PATHINFO_FILENAME);
+        if (preg_match(self::UUID_PATTERN, $uuid)) {
+            $context["dataServiceAccessCredentialId"] = "urn:ngsi-ld:DataServiceAccessCredential:{$uuid}";
+        }
+        return $context;
+    }
+
     private function readFile(string $path): string
     {
-        return $this->runCommand(["cat", "--", $path]);
+        return $this->runCommand(["cat", "--", $path], null, "REMOTE_FILE_READ_FAILED", $this->fileContext($path));
     }
 
     private function pathExists(string $path, string $test = "-e"): bool
     {
         [$status] = $this->executeRemote(["test", $test, $path]);
         if ($status > 1) {
-            throw new RuntimeException("Unable to check {$path} on the WoT server");
+            throw new PolicyException("REMOTE_PATH_CHECK_FAILED", $this->fileContext($path));
         }
         return $status === 0;
     }
@@ -581,14 +648,20 @@ SHELL;
     private function writeFile(string $path, string $content): void
     {
         $directory = dirname($path);
-        $permissions = $this->pathExists($path) ? rtrim($this->runCommand(["stat", "-Lc", "%a", "--", $path]), "\n") : "0644";
-        $temporaryPath = rtrim($this->runCommand(["mktemp", "--", $directory . "/.wot-policy-XXXXXX"]), "\n");
+        $context = $this->fileContext($path);
+        $permissions = $this->pathExists($path) ? rtrim($this->runCommand(["stat", "-Lc", "%a", "--", $path], null, "REMOTE_FILE_MODE_FAILED", $context), "\n") : "0644";
+        $temporaryPath = rtrim($this->runCommand(["mktemp", "--", $directory . "/.wot-policy-XXXXXX"], null, "REMOTE_TEMP_FILE_FAILED", $context), "\n");
         try {
             $this->runCommand("cat > " . $this->shellCommand([$temporaryPath]) . " && " .
                 $this->shellCommand(["chmod", "--", $permissions, $temporaryPath]) . " && " .
-                $this->shellCommand(["mv", "-fT", "--", $temporaryPath, $path]), $content);
-        } finally {
-            $this->runCommand(["rm", "-f", "--", $temporaryPath]);
+                $this->shellCommand(["mv", "-fT", "--", $temporaryPath, $path]), $content, "REMOTE_FILE_WRITE_FAILED", $context);
+        } catch (PolicyException $exception) {
+            try {
+                $this->runCommand(["rm", "-f", "--", $temporaryPath], null, "REMOTE_TEMP_CLEANUP_FAILED", $context);
+            } catch (PolicyException $cleanupError) {
+                $exception->additionalErrors[] = $cleanupError;
+            }
+            throw $exception;
         }
     }
 
@@ -596,7 +669,7 @@ SHELL;
     {
         $directory = sys_get_temp_dir() . "/wot-opa-" . bin2hex(random_bytes(8));
         if (!mkdir($directory, 0700)) {
-            throw new RuntimeException("Unable to prepare the WoT policy bundle");
+            throw new PolicyException("OPA_BUNDLE_BUILD_FAILED");
         }
         $archivePath = $directory . "/policies.tar";
         $bundlePath = $archivePath . ".gz";
@@ -605,7 +678,7 @@ SHELL;
             $archive->startBuffering();
             $prefix = rtrim($policiesDirectory, "/") . "/";
             if ($this->pathExists($policiesDirectory, "-d")) {
-                $paths = explode("\0", $this->runCommand(["find", $prefix, "-name", "*.rego", "-xtype", "f", "-print0"]));
+                $paths = explode("\0", $this->runCommand(["find", $prefix, "-name", "*.rego", "-xtype", "f", "-print0"], null, "REMOTE_POLICY_LIST_FAILED"));
                 sort($paths, SORT_STRING);
                 foreach ($paths as $path) {
                     if ($path !== "" && !isset($changes[$path])) {
@@ -620,9 +693,20 @@ SHELL;
             $archive->compress(Phar::GZ);
             $bundle = file_get_contents($bundlePath);
             if ($bundle === false) {
-                throw new RuntimeException("Unable to read the WoT policy bundle");
+                throw new PolicyException("OPA_BUNDLE_READ_FAILED");
             }
-            $this->runCommand(["timeout", "--signal=KILL", "30s", ...$compose, "exec", "-T", "opa", $opaBinary, "check", "--bundle", "/dev/stdin"], $bundle);
+            $command = ["timeout", "--signal=KILL", "30s", ...$compose, "exec", "-T", "opa", $opaBinary, "check", "--bundle", "/dev/stdin"];
+            [$status, $output] = $this->executeRemote($this->shellCommand($command) . " 2>&1", $bundle);
+            if ($status !== 0) {
+                if (in_array($status, [124, 137], true)) {
+                    throw new PolicyException("OPA_VALIDATION_TIMEOUT", ["timeoutSeconds" => 30]);
+                }
+                if (preg_match('/([a-zA-Z0-9._-]+\.rego):(\d+)(?::|\s)/', $output, $matches)) {
+                    throw new PolicyException("OPA_POLICY_INVALID", $this->fileContext($matches[1]) + ["lineNumber" => (int) $matches[2]]);
+                }
+                throw new PolicyException(str_contains($output, "rego_") || str_contains($output, "bundle load failed") ?
+                    "OPA_BUNDLE_REJECTED" : "OPA_VALIDATION_UNAVAILABLE");
+            }
         } finally {
             unset($archive);
             foreach ([$bundlePath, $archivePath] as $path) {
@@ -634,12 +718,16 @@ SHELL;
         }
     }
 
-    private function runCommand(array|string $command, ?string $input = null): string
+    private function runCommand(array|string $command, ?string $input = null, string $code = "REMOTE_COMMAND_FAILED", array $context = []): string
     {
         [$status, $output] = $this->executeRemote($command, $input);
         if ($status !== 0) {
-            $description = is_array($command) ? implode(" ", $command) : $command;
-            throw new RuntimeException("WoT deployment command failed ({$status}): {$description}");
+            if ($code === "APISIX_RESTART_FAILED" && in_array($status, [124, 137], true)) {
+                throw new PolicyException("APISIX_RESTART_TIMEOUT", ["timeoutSeconds" => 30]);
+            }
+            $context["exitStatus"] = $status;
+            $context["remoteOperation"] = is_array($command) ? $command[0] : "write";
+            throw new PolicyException($code, $context);
         }
         return $output;
     }

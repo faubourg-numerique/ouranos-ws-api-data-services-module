@@ -4,64 +4,61 @@ namespace API\Modules\DataServices\Managers;
 
 use API\Enums\NgsiLdAttributeType;
 use API\Managers\EntityManager;
-use API\Managers\PropertyManager;
-use API\Managers\TypeManager;
 use API\Models\Entity;
+use API\Modules\DataServices\Exceptions\PolicyException;
 use API\Modules\DataServices\Models\DataServiceAccess;
 use API\Modules\DSC\Managers\ContractDetailManager;
-use API\Modules\DSC\Managers\ContractManager;
-use API\Modules\DSC\Managers\RoleManager;
 use DomainException;
 
 class DataServiceAccessPolicyGenerator
 {
     const WOT_ROUTES_COMMENT = "# ouranos-ws-wot-routes: ";
 
-    private RoleManager $roleManager;
+    private PolicyReferenceManager $references;
     private ContractDetailManager $contractDetailManager;
-    private ContractManager $contractManager;
-    private DataServiceManager $dataServiceManager;
     private DataServiceActionManager $dataServiceActionManager;
     private DataServicePropertyManager $dataServicePropertyManager;
     private DataActionManager $dataActionManager;
-    private TypeManager $typeManager;
-    private PropertyManager $propertyManager;
 
     public function __construct(EntityManager $entityManager)
     {
-        $this->roleManager = new RoleManager($entityManager);
+        $this->references = new PolicyReferenceManager($entityManager);
         $this->contractDetailManager = new ContractDetailManager($entityManager);
-        $this->contractManager = new ContractManager($entityManager);
-        $this->dataServiceManager = new DataServiceManager($entityManager);
         $this->dataServiceActionManager = new DataServiceActionManager($entityManager);
         $this->dataServicePropertyManager = new DataServicePropertyManager($entityManager);
         $this->dataActionManager = new DataActionManager($entityManager);
-        $this->typeManager = new TypeManager($entityManager);
-        $this->propertyManager = new PropertyManager($entityManager);
     }
 
-    public function generateRego(DataServiceAccess $dataServiceAccess, EntityManager $woTEntityManager): string
+    public function generateRego(DataServiceAccess $dataServiceAccess, ?EntityManager $woTEntityManager, ?array $details = null): string
     {
-        $role = $this->roleManager->readOne($dataServiceAccess->hasRole);
-        if ($role->hasWorkspace !== $dataServiceAccess->hasWorkspace || !$role->name) {
-            throw new DomainException("The data service access must reference a named role in this workspace");
+        // An explicitly empty snapshot revokes the last grant without querying the WoT broker.
+        if ($details === []) {
+            return $this->buildRego($dataServiceAccess->id, "", [], []);
         }
 
-        [$type, $actions, $properties] = $this->readDataService($dataServiceAccess);
-        $resources = $this->readWoTResources($dataServiceAccess->hasDataService, $actions, $properties);
+        $role = $this->references->read($dataServiceAccess, "hasRole", "Role");
+        if (!$role->name) {
+            throw new PolicyException("ROLE_NAME_MISSING", ["roleId" => $role->id, "dataServiceAccessId" => $dataServiceAccess->id]);
+        }
+
+        [$type, $actions, $properties, $actionIds, $propertyIds] = $this->readDataService($dataServiceAccess);
+        $resources = $this->readWoTResources($dataServiceAccess->hasDataService, $actions, $properties, $actionIds, $propertyIds);
         $entities = null;
         $objectsByScope = [];
         $permissions = [];
         $routes = [];
-        foreach ($this->readContracts($dataServiceAccess) as [$contract, $detail]) {
+        foreach ($this->readContracts($dataServiceAccess, $details) as [$contract, $detail]) {
             if (!$detail->scopeEntity) {
-                throw new DomainException("Set a scope entity on contract detail {$detail->id} to generate a WoT policy");
+                throw new PolicyException("CONTRACT_DETAIL_SCOPE_MISSING", ["contractDetailId" => $detail->id, "contractId" => $contract->id]);
             }
             if (!$resources) {
                 continue;
             }
 
-            $entities ??= $woTEntityManager->readMultiple(type: $type->name);
+            $entities ??= PolicyException::attempt("WOT_ENTITIES_READ_FAILED", [
+                "typeId" => $type->id, "typeName" => $type->name, "contextBrokerId" => $woTEntityManager->getContextBrokerId(),
+                "dataServiceAccessId" => $dataServiceAccess->id, "contractDetailId" => $detail->id, "contractId" => $contract->id
+            ], fn () => $woTEntityManager->readMultiple(type: $type->name));
             $objects = $objectsByScope[$detail->scopeEntity] ??= $this->readScopedWoTObjects($entities, $detail->scopeEntity);
             foreach ($objects as [$objectPath, $scheme, $port]) {
                 $uri = $objectPath . "/*";
@@ -91,9 +88,21 @@ class DataServiceAccessPolicyGenerator
             }
         }
 
-        $routesComment = self::WOT_ROUTES_COMMENT . json_encode(array_values($routes), JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
-        $regoPermissions = json_encode($permissions, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT);
-        $roleName = json_encode($role->name, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        return $this->buildRego($dataServiceAccess->id, $role->name, $routes, $permissions);
+    }
+
+    private function buildRego(string $dataServiceAccessId, string $name, array $routes, array $permissions): string
+    {
+        try {
+            $component = "routes";
+            $routesComment = self::WOT_ROUTES_COMMENT . json_encode(array_values($routes), JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
+            $component = "permissions";
+            $regoPermissions = json_encode($permissions, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT);
+            $component = "role name";
+            $roleName = json_encode($name, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        } catch (\JsonException $exception) {
+            throw new PolicyException("REGO_ENCODING_FAILED", compact("component", "dataServiceAccessId"), $exception);
+        }
         return <<<REGO
         {$routesComment}
         package system
@@ -178,11 +187,17 @@ class DataServiceAccessPolicyGenerator
         return false;
     }
 
-    private function readWoTResources(string $dataServiceId, array $actions, array $properties): array
+    private function readWoTResources(string $dataServiceId, array $actions, array $properties, array $actionIds, array $propertyIds): array
     {
+        $context = [
+            "dataServiceId" => $dataServiceId,
+            "dataActionIds" => array_values($actionIds),
+            "dataServiceActionIds" => array_keys($actionIds),
+            "actionNames" => $actions
+        ];
         $hasCommandAction = in_array("COMMAND", $actions, true);
         if ($hasCommandAction && count($actions) > 1) {
-            throw new DomainException("DataService {$dataServiceId} cannot combine COMMAND with other actions");
+            throw new PolicyException("COMMAND_ACTION_CONFLICT", $context + ["otherActionNames" => array_values(array_diff($actions, ["COMMAND"]))]);
         }
 
         $resources = [];
@@ -193,7 +208,12 @@ class DataServiceAccessPolicyGenerator
 
             $isWoTAction = $property->command && $property->commandType === "request";
             if ($isWoTAction !== $hasCommandAction || ($property->command && !$isWoTAction)) {
-                throw new DomainException("DataService {$dataServiceId} has actions incompatible with the command metadata of property {$property->name}");
+                $code = $property->command && !$isWoTAction ? "COMMAND_TYPE_INVALID" :
+                    ($hasCommandAction ? "COMMAND_REQUEST_REQUIRED" : "COMMAND_ACTION_REQUIRED");
+                throw new PolicyException($code, $context + [
+                    "propertyId" => $property->id, "propertyName" => $property->name,
+                    "dataServicePropertyId" => $propertyIds[$property->id], "commandType" => $property->commandType
+                ]);
             }
 
             $resources[] = [
@@ -207,48 +227,53 @@ class DataServiceAccessPolicyGenerator
 
     private function readDataService(DataServiceAccess $dataServiceAccess): array
     {
-        $service = $this->dataServiceManager->readOne($dataServiceAccess->hasDataService);
-        $type = $this->typeManager->readOne($service->hasEntityType);
-        if ($service->hasWorkspace !== $dataServiceAccess->hasWorkspace || $type->hasWorkspace !== $dataServiceAccess->hasWorkspace) {
-            throw new DomainException("The data service and its type must belong to this workspace");
-        }
-
+        $service = $this->references->read($dataServiceAccess, "hasDataService", "DataService");
+        $type = $this->references->read($service, "hasEntityType", "Type");
+        $context = ["dataServiceId" => $service->id, "typeId" => $type->id];
         $workspaceQuery = "hasWorkspace==" . json_encode($dataServiceAccess->hasWorkspace, JSON_THROW_ON_ERROR);
         $query = $workspaceQuery . ";hasDataService==" . json_encode($service->id, JSON_THROW_ON_ERROR);
-        $dataActions = $this->dataActionManager->readMultiple(null, true);
+        $dataActions = PolicyException::attempt("DATA_ACTIONS_READ_FAILED", $context, fn () => $this->dataActionManager->readMultiple(null, true));
+        $links = PolicyException::attempt("DATA_SERVICE_ACTIONS_READ_FAILED", $context, fn () => $this->dataServiceActionManager->readMultiple($query));
         $actions = [];
-        foreach ($this->dataServiceActionManager->readMultiple($query) as $action) {
+        $actionIds = [];
+        foreach ($links as $action) {
             if (isset($dataActions[$action->hasDataAction])) {
-                $actions[] = $dataActions[$action->hasDataAction]->name;
+                $actionIds[$action->id] = $action->hasDataAction;
+                $actions[$action->hasDataAction] = $dataActions[$action->hasDataAction]->name;
             }
         }
 
         $properties = [];
+        $propertyIds = [];
         if ($actions) {
-            foreach ($this->dataServicePropertyManager->readMultiple($query) as $property) {
-                $properties[] = $this->propertyManager->readOne($property->hasProperty);
+            $links = PolicyException::attempt("DATA_SERVICE_PROPERTIES_READ_FAILED", $context, fn () => $this->dataServicePropertyManager->readMultiple($query));
+            foreach ($links as $property) {
+                $properties[] = $this->references->read($property, "hasProperty", "Property");
+                $propertyIds[$property->hasProperty] = $property->id;
             }
         }
-        return [$type, array_values(array_unique($actions)), $properties];
+        return [$type, array_values(array_unique($actions)), $properties, $actionIds, $propertyIds];
     }
 
-    private function readContracts(DataServiceAccess $dataServiceAccess): iterable
+    private function readContracts(DataServiceAccess $dataServiceAccess, ?array $details = null): iterable
     {
-        $workspaceQuery = "hasWorkspace==" . json_encode($dataServiceAccess->hasWorkspace, JSON_THROW_ON_ERROR);
-        $query = $workspaceQuery . ";hasRole==" . json_encode($dataServiceAccess->hasRole, JSON_THROW_ON_ERROR);
-        $details = $this->contractDetailManager->readMultiple($query);
-        if (!$details) {
-            throw new DomainException("The role must be referenced by a contract detail in this workspace");
+        $context = ["workspaceId" => $dataServiceAccess->hasWorkspace, "roleId" => $dataServiceAccess->hasRole];
+        if ($details === null) {
+            $workspaceQuery = "hasWorkspace==" . json_encode($dataServiceAccess->hasWorkspace, JSON_THROW_ON_ERROR);
+            $query = $workspaceQuery . ";hasRole==" . json_encode($dataServiceAccess->hasRole, JSON_THROW_ON_ERROR);
+            $details = PolicyException::attempt("ROLE_DETAILS_READ_FAILED", $context, fn () => $this->contractDetailManager->readMultiple($query));
+            if (!$details) {
+                throw new PolicyException("MANUAL_ROLE_WITHOUT_CONTRACT_DETAIL", $context);
+            }
         }
 
-        $contracts = [];
         foreach ($details as $detail) {
-            $contract = $contracts[$detail->hasContract] ??= $this->contractManager->readOne($detail->hasContract);
-            if ($contract->hasWorkspace !== $dataServiceAccess->hasWorkspace) {
-                throw new DomainException("Contract {$contract->id} does not belong to this workspace");
-            }
+            $contract = $this->references->read($detail, "hasContract", "Contract");
             if ($contract->validToTime <= $contract->validFromTime) {
-                throw new DomainException("Contract {$contract->id} must have a valid time interval");
+                throw new PolicyException("CONTRACT_INTERVAL_INVALID", [
+                    "contractId" => $contract->id, "contractDetailId" => $detail->id,
+                    "validFromTime" => $contract->validFromTime, "validToTime" => $contract->validToTime
+                ]);
             }
 
             yield [$contract, $detail];

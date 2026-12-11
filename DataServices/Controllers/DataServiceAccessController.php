@@ -2,23 +2,20 @@
 
 namespace API\Modules\DataServices\Controllers;
 
-use API\Controllers\EntityController;
 use API\Enums\MimeType;
 use API\Managers\WorkspaceManager;
 use API\Models\ErrorInfo;
 use API\Modules\DataServices\Managers\DataServiceAccessCredentialManager;
 use API\Modules\DataServices\Managers\DataServiceAccessManager;
-use API\Modules\DataServices\Managers\DataServiceAccessPolicyDeployer;
 use API\Modules\DataServices\Managers\DataServiceAccessPolicyGenerator;
 use API\Modules\DataServices\Models\DataServiceAccess;
+use API\Modules\DataServices\Models\PolicyOperation;
 use API\StaticClasses\Utils;
 use Core\API;
-use Core\Controller;
 use Core\HttpResponseStatusCodes;
 use DomainException;
-use RuntimeException;
 
-class DataServiceAccessController extends Controller
+class DataServiceAccessController extends PolicyController
 {
     private WorkspaceManager $workspaceManager;
     private DataServiceAccessManager $dataServiceAccessManager;
@@ -53,6 +50,7 @@ class DataServiceAccessController extends Controller
 
         $data = API::request()->getDecodedJsonBody();
 
+        $data["synchronized"] = false;
         $dataServiceAccess = new DataServiceAccess($data);
         $dataServiceAccess->id = Utils::generateUniqueNgsiLdUrn(DataServiceAccess::TYPE);
 
@@ -84,6 +82,10 @@ class DataServiceAccessController extends Controller
 
         $data = API::request()->getDecodedJsonBody();
 
+        $data["synchronized"] = $dataServiceAccess->synchronized &&
+            $dataServiceAccess->hasRole === ($data["hasRole"] ?? null) &&
+            $dataServiceAccess->hasDataService === ($data["hasDataService"] ?? null) &&
+            $dataServiceAccess->hasWorkspace === ($data["hasWorkspace"] ?? null);
         $dataServiceAccess->update($data);
 
         $this->dataServiceAccessManager->update($dataServiceAccess);
@@ -131,15 +133,14 @@ class DataServiceAccessController extends Controller
         if (!$this->dataServiceAccessManager->belongsToWorkspace($id, $workspace->id)) {
             $this->policyError(HttpResponseStatusCodes::HTTP_NOT_FOUND, "Data service access not found in this workspace");
         }
-        $dataServiceAccess = $this->dataServiceAccessManager->readOne($id);
+        if ($credentialType === "Rego") {
+            $operation = new PolicyOperation($workspaceId, "publish", DataServiceAccess::TYPE, $id);
+            $this->runPolicyOperation($operation, fn ($workspace, $manager) => $manager->manual($workspace, $id, true));
+        }
 
+        $dataServiceAccess = $this->dataServiceAccessManager->readOne($id);
         try {
-            if ($credentialType === "Rego") {
-                $entityManager = (new EntityController())->buildEntityManager($workspace);
-                $policy = $this->policyGenerator->generateRego($dataServiceAccess, $entityManager);
-            } else {
-                $policy = $this->policyGenerator->generateOdrl($dataServiceAccess);
-            }
+            $policy = $this->policyGenerator->generateOdrl($dataServiceAccess);
             $credential = $this->dataServiceAccessCredentialManager->storePolicy($dataServiceAccess->id, $credentialType, $serviceType, $policy);
         } catch (DomainException $exception) {
             $this->policyError(HttpResponseStatusCodes::HTTP_BAD_REQUEST, $exception->getMessage());
@@ -158,20 +159,8 @@ class DataServiceAccessController extends Controller
             $this->policyError(HttpResponseStatusCodes::HTTP_NOT_FOUND, "Data service access not found in this workspace");
         }
 
-        $credentials = $this->dataServiceAccessCredentialManager->readForDataServiceAccess($id);
-        try {
-            (new DataServiceAccessPolicyDeployer())->deploy($credentials);
-        } catch (DomainException $exception) {
-            $status = $exception->getCode() === HttpResponseStatusCodes::HTTP_CONFLICT
-                ? HttpResponseStatusCodes::HTTP_CONFLICT
-                : HttpResponseStatusCodes::HTTP_BAD_REQUEST;
-            $this->policyError($status, $exception->getMessage());
-        } catch (RuntimeException $exception) {
-            $this->policyError(HttpResponseStatusCodes::HTTP_BAD_GATEWAY, $exception->getMessage());
-        }
-
-        API::response()->setStatusCode(HttpResponseStatusCodes::HTTP_NO_CONTENT);
-        API::response()->send();
+        $operation = new PolicyOperation($workspaceId, "deploy", DataServiceAccess::TYPE, $id);
+        $this->runPolicyOperation($operation, fn ($workspace, $manager) => $manager->manual($workspace, $id, false));
     }
 
     private function policyError(int $statusCode, string $title): never
