@@ -167,16 +167,23 @@ class DataServiceAccessPolicyManager
         return [$details, $accesses];
     }
 
-    public function synchronize(Workspace $workspace, array $roleIds, ?ContractDetail $target = null): void
+    public function synchronize(
+        Workspace $workspace,
+        array $roleIds,
+        ?ContractDetail $target = null,
+        array $updatedContractDetails = []
+    ): void
     {
         $roles = $credentials = $accesses = $affectedDetails = [];
         $this->operation->step = "resolve";
+        // A ContractDetail is saved with synchronized=false. A Contract update affects its own details.
+        foreach ($updatedContractDetails as $detail) {
+            $this->setStatus($detail, false);
+        }
+
         foreach (array_unique($roleIds) as $roleId) {
             [$details, $linked] = $this->readRole($workspace, $roleId);
             $roles[$roleId] = [$details, $linked];
-            foreach ($details ?? [] as $detail) {
-                $this->setStatus($detail, false);
-            }
             foreach ($linked ?? [] as $access) {
                 $this->setStatus($access, false);
                 if ($details !== null) {
@@ -217,7 +224,7 @@ class DataServiceAccessPolicyManager
                     $synchronized = !in_array(false, $success, true);
                     $target->synchronized = $synchronized;
                 }
-                if ($synchronized) {
+                if ($synchronized && !$detail->synchronized) {
                     $this->setStatus($detail, true);
                 } elseif ($linked === null) {
                     $this->operation->addError(new PolicyException("CONTRACT_DETAIL_STATUS_UNKNOWN", [
